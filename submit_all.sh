@@ -1,22 +1,36 @@
 #!/bin/bash
-# Submits every experiment to SLURM in the right order, using job dependencies:
+# Submits every experiment to SLURM in the right order, never using more than
+# 80 cores at once. Array throttles (%N) are set here, on the command line,
+# where they override the #SBATCH --array lines, so the core budget is all in
+# one place.
 #
-#   IMADA runs        imada_slurm.sh        starts now (needs no tuning)
-#   irace tuning      irace_slurm.sh        starts now
-#   main runs         instances_slurm.sh    after tuning
-#   cores, 1 and 10   cores_slurm.sh        after tuning
-#   2-hour runs       long_slurm.sh         after tuning
-#   move pools        pools_slurm.sh        after the main runs (its "ours"
-#                                           tasks reuse the main r_sa_ours
-#                                           results instead of rerunning them)
+# Phase 1, tuning                                              cores   ~hours
+#   irace tuning   27 tasks x 4 cores, 14 at a time               56     100
+#   IMADA runs     10 tasks x 4 cores,  6 at a time               24      31
+#     27 tasks take two waves whether 14 or 20 run at once, so %14 costs
+#     nothing and frees 24 cores for IMADA.
 #
-# Dependencies use afterok: if any tuning task fails, the jobs after it never
-# start (squeue shows "DependencyNeverSatisfied"). Fix the failure, then
-# resubmit those jobs by hand, e.g. sbatch instances_slurm.sh.
+# Phase 2, after tuning succeeds (and IMADA has ended), two lanes of 40:
+#   Lane A  2-hour runs   10 tasks x 4 cores, all at once         40     188
+#           then 1 core   10 tasks x 1 core, all at once          10      16
+#   Lane B  main runs     10 tasks x 4 cores, all at once         40     140
+#           then pools    30 tasks x 4 cores, 10 at a time        40      47
+#           then 10 cores 10 tasks x 10 cores, 4 at a time        40      47
+#   Peak: 40 + 40 = 80. Phase 2 takes about 233 h, so everything about
+#   333 h (14 days) if the cores are free.
+#
+# The pools follow the main runs because their "ours" tasks reuse the main
+# r_sa_ours results instead of rerunning them.
+#
+# Within a lane, a job starts when the one before it has ended (afterany), so
+# one failed task does not stall the lane. Jobs that use tuned parameters
+# need the tuning to have succeeded (afterok): if a tuning task fails, both
+# lanes never start (squeue shows "DependencyNeverSatisfied"). Fix it, then
+# cancel the pending jobs and run this script again.
 #
 # run_pools.py is read when the pools job starts, not now, so its POOLS list
 # (the best selection/acceptance per move pool) can still be updated from the
-# new tuning before the main runs finish.
+# new tuning before then.
 #
 # Run from the repo root on the login node:
 #   bash submit_all.sh            submit everything
@@ -53,22 +67,30 @@ submit() {
     fi
 }
 
-imada=$(submit imada_slurm.sh)
-irace=$(submit irace_slurm.sh)
-instances=$(submit --dependency=afterok:$irace instances_slurm.sh)
-cores1=$(submit --dependency=afterok:$irace -c 1 cores_slurm.sh)
-cores10=$(submit --dependency=afterok:$irace -c 10 cores_slurm.sh)
-long=$(submit --dependency=afterok:$irace long_slurm.sh)
-pools=$(submit --dependency=afterok:$instances pools_slurm.sh)
+# Phase 1: 56 + 24 = 80 cores
+irace=$(submit --array=1-27%14 irace_slurm.sh)
+imada=$(submit --array=1-10%6 imada_slurm.sh)
+
+# Phase 2 starts when tuning has succeeded and IMADA has ended
+after_phase1="afterok:$irace,afterany:$imada"
+
+# Lane A: 40 cores, then 10
+long=$(submit --dependency=$after_phase1 --array=1-10 long_slurm.sh)
+cores1=$(submit --dependency=afterok:$irace,afterany:$long -c 1 --array=1-10 cores_slurm.sh)
+
+# Lane B: 40 cores throughout
+instances=$(submit --dependency=$after_phase1 --array=1-10 instances_slurm.sh)
+pools=$(submit --dependency=afterok:$irace,afterany:$instances --array=1-30%10 pools_slurm.sh)
+cores10=$(submit --dependency=afterok:$irace,afterany:$pools -c 10 --array=1-10%4 cores_slurm.sh)
 
 cat <<EOF
 Submitted:
-  IMADA runs       $imada
-  irace tuning     $irace
-  main runs        $instances   (after $irace)
-  cores, 1 core    $cores1   (after $irace)
-  cores, 10 cores  $cores10   (after $irace)
-  2-hour runs      $long   (after $irace)
-  move pools       $pools   (after $instances)
+  Phase 1  irace tuning     $irace   (56 cores)
+           IMADA runs       $imada   (24 cores)
+  Lane A   2-hour runs      $long   (40 cores, after $irace and $imada)
+           cores, 1 core    $cores1   (10 cores, after $long)
+  Lane B   main runs        $instances   (40 cores, after $irace and $imada)
+           move pools       $pools   (40 cores, after $instances)
+           cores, 10 cores  $cores10   (40 cores, after $pools)
 Check with: squeue -u \$USER
 EOF
