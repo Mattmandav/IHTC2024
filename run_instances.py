@@ -53,14 +53,14 @@ SELECTIONS = {"random": "r", "qlearner": "QL", "mcrl": "mcrl"}
 ACCEPTANCES = {"sa": "sa", "r2r": "r2r", "improve_only": "io"}
 
 
-def method_id(selection, acceptance):
+def method_id(selection, acceptance, heuristic_set=HEURISTIC_SET):
     """Same naming as run_irace.py, e.g. QL_sa_ours."""
-    return "{}_{}_{}".format(SELECTIONS[selection], ACCEPTANCES[acceptance], HEURISTIC_SET)
+    return "{}_{}_{}".format(SELECTIONS[selection], ACCEPTANCES[acceptance], heuristic_set)
 
 
-def tuned_params(selection, acceptance):
+def tuned_params(selection, acceptance, heuristic_set=HEURISTIC_SET):
     """Best configuration found by irace: the first row of its CSV."""
-    path = os.path.join(IRACE_FOLDER, method_id(selection, acceptance) + ".csv")
+    path = os.path.join(IRACE_FOLDER, method_id(selection, acceptance, heuristic_set) + ".csv")
     if not os.path.isfile(path):
         sys.exit("No tuned parameters at {}".format(path))
     with open(path) as f:
@@ -95,7 +95,7 @@ def write_json(path, data):
 
 
 def run_job(instance, time_limit, selection, acceptance, params, rep, cores, folder,
-            search_stats=False):
+            search_stats=False, heuristic_set=HEURISTIC_SET):
     """With search_stats, also saves iteration counts over time to
     stats_<instance>.json and adds their totals to the result file."""
     os.makedirs(folder, exist_ok=True)
@@ -114,7 +114,7 @@ def run_job(instance, time_limit, selection, acceptance, params, rep, cores, fol
         acceptance_selection=acceptance,
         sequence_length=params["sequence_length"],
         num_cores=cores,
-        heuristic_set=HEURISTIC_SET,
+        heuristic_set=heuristic_set,
         record_greedy_cycles=True,
         search_stats_file=stats_path if search_stats else None,
     )
@@ -154,7 +154,8 @@ def run_job(instance, time_limit, selection, acceptance, params, rep, cores, fol
     # Written last: its presence marks the job as done
     write_json(result_path, {
         "instance": instance,
-        "method": method_id(selection, acceptance),
+        "method": method_id(selection, acceptance, heuristic_set),
+        "heuristic_set": heuristic_set,
         "selection": selection,
         "acceptance": acceptance,
         "replication": rep,
