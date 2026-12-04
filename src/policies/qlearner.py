@@ -292,9 +292,9 @@ class QLearner:
             state: tuple
                 state to find the argmax of
         """
-        if state == None:
-            return np.argmax(self.__q_table[...])
-        elif type(state) == tuple:
+        if state is None:
+            state = self.__current_state
+        if type(state) == tuple:
             return np.argmax(self.__q_table[state + (...,)])
         else:
             return np.argmax(self.__q_table[(state,) + (...,)])
@@ -308,8 +308,8 @@ class QLearner:
             state: tuple
                 state to find the argmax of
         """
-        # if state == None:
-        #     return tuple(np.unravel_index(self.__q_table.argmax(), self.__q_table.shape))
+        if state is None:
+            state = self.__current_state
         return tuple(
             np.unravel_index(
                 self.__q_table[state + (...,)].argmax(),

@@ -238,69 +238,57 @@ class Optimiser:
             "ElectiveUnscheduledPatients": [],
         }
 
-        # QLEARNING ELEMENTS
-        self.max_sequence_length = (
-            sequence_length  # putting one here to allow for test case to be ran
-        )
+        # REINFORCEMENT LEARNING ELEMENTS (Q-learning and MCRL)
+        # A state is (position in the sequence, previous operator). The
+        # previous operator at position 0 is a dummy "start" index, n. An
+        # action is an index into llh_names, which for the Q-learner includes
+        # "End". So the tables are (sequence_length, n + 1, n), with no unused
+        # action columns that an argmax could pick.
+        #
+        # The tables live in the parent process. Each iteration the parent
+        # chooses one operator sequence per candidate from the tables, the
+        # pool workers only apply the sequences and score each step, and the
+        # parent then updates the tables from those scores. Updates made
+        # inside a worker would be lost, because a worker is a forked copy.
+        self.max_sequence_length = sequence_length
         number_of_low_level_heuristics = len(self.llh_names)
-        base_learn_rate = 0.1
+        self.start_index = number_of_low_level_heuristics
+        self.end_index = self.llh_dict.get("End")
+        table_shape = (
+            self.max_sequence_length,
+            number_of_low_level_heuristics + 1,
+            number_of_low_level_heuristics,
+        )
         discount_factor = 1
-        # need self object for the qlearner agent, so this is can be called later on
         self.agent = qlearner.QLearner(
-            n_states=(
-                self.max_sequence_length,
-                number_of_low_level_heuristics + 2,
-            ),  # need pointers for these 2 values
-            n_actions=number_of_low_level_heuristics
-            + 2,  # Plus one to signfy the action of ending the sequence of LLHs
-            learn_rate=base_learn_rate,
+            n_states=table_shape[:2],
+            n_actions=table_shape[2],
+            learn_rate=1,
             discount_factor=discount_factor,
             q_table=None,
             current_state=None,
             new_state=None,
         )
 
-        # Initialise the qtable using inputs above
-        # Default q_value is 0.0, set to 1.0 to be optimistic (if using 1-0 reward)
+        # Optimistic initial Q-values, so untried operators get tried
         starting_q_value = 1.0
         self.agent.initialiseQTable(q_value=starting_q_value)
 
-        # decaying learning rate setup
-        self.agent.setLearnRate(1)
-        self.NVisits = np.zeros(
-            (
-                self.max_sequence_length,
-                number_of_low_level_heuristics + 2,
-                number_of_low_level_heuristics + 2,
-            )
-        )
+        # Visit counts give the learning rate 1/N (Q-learning) and the
+        # averages (MCRL)
+        self.NVisits = np.zeros(table_shape)
 
-        # maximum exploration probability for decaying e-greedy
+        # Decaying epsilon-greedy exploration
         self.max_explore = 1
-
-        # maximum exploration probability for decaying e-greedy
         self.min_explore = 0.005
-
-        # rate of decay for decaying e-greedy
         self.explore_decay_rate = lambda_qlearner
 
+        # One episode per candidate sequence
         self.episode = 0
 
-        self.returns = np.zeros(
-            (
-                self.max_sequence_length,
-                number_of_low_level_heuristics + 2,
-                number_of_low_level_heuristics + 2,
-            )
-        )
-
-        self.mc_table = np.zeros(
-            (
-                self.max_sequence_length,
-                number_of_low_level_heuristics + 2,
-                number_of_low_level_heuristics + 2,
-            )
-        )
+        # MCRL: summed returns and their averages
+        self.returns = np.zeros(table_shape)
+        self.mc_table = np.zeros(table_shape)
 
     """
     Solution checking
@@ -445,12 +433,20 @@ class Optimiser:
                         self.random_solution_adjustment,
                         [(sol, rd.randint(1, 100000)) for sol in solution_pool],
                     )
-                elif self.heuristic_selection == "qlearner":
-                    new_solutions = p.map(
-                        self.qlearner_solution_adjustment, solution_pool
+                elif self.heuristic_selection in ("qlearner", "mcrl"):
+                    # Choose in the parent, apply in the workers, learn in
+                    # the parent (see the comment where the tables are set up)
+                    sequences = [self.choose_sequence() for _ in solution_pool]
+                    results = p.starmap(
+                        self.apply_sequence,
+                        [
+                            (sol, seq, rd.randint(1, 100000))
+                            for sol, seq in zip(solution_pool, sequences)
+                        ],
                     )
-                elif self.heuristic_selection == "mcrl":
-                    new_solutions = p.map(self.mcrl_solution_adjustment, solution_pool)
+                    new_solutions = [solution for solution, _ in results]
+                    for seq, (_, step_scores) in zip(sequences, results):
+                        self.learn_from_sequence(seq, step_scores)
                 values = p.map(self.solution_score, new_solutions)
 
             stats["iterations"] += 1
@@ -562,204 +558,123 @@ class Optimiser:
         # Return final solution
         return new_solution
 
-    def qlearner_solution_adjustment(self, solution):
-        """
-        Takes self and solution as input, applies an operator and returns new solution.
-        """
-
-        new_solution = solution
-        number_of_low_level_heuristics = len(self.llh_names)
-        self.agent.setCurrentState((0, number_of_low_level_heuristics + 1))
-
-        # epsilon-Greedy policy for picking actions dervied from Q
-        # Magic number here - can be changed and switched to a better regime
-        # explore_prob = 0.1
-
-        self.episode += 1
-
-        # Update explore probability
-        explore_prob = self.min_explore + (
-            self.max_explore - self.min_explore
-        ) * np.exp(-self.explore_decay_rate * self.episode)
-
-        # e.g. decaying epslion-greedy, UCB (Book: warren B. Powell Approximate Dynamic Programming has some more in)
-        if np.random.uniform() < explore_prob:
-            # Explore Randomly
-            operator_number = self.llh_dict[rd.choices(self.llh_names[:-1])[0]]
-        else:
-            # Exploit best action
-            operator_number = self.agent.getBestAction()
-
-        # Set a dummy new state to get into the while loop
-        self.agent.setNewState((1, None))
-
-        # How many times operator has been taken
-        self.NVisits[self.agent.getCurrentState() + (operator_number,)] += 1
-
-        # Find dynamic learning rate
-        self.agent.setLearnRate(
-            1 / self.NVisits[self.agent.getCurrentState() + (operator_number,)]
+    def explore_probability(self):
+        return self.min_explore + (self.max_explore - self.min_explore) * np.exp(
+            -self.explore_decay_rate * self.episode
         )
 
-        # Hold current score to evaluate reward later on
-        current_score = self.solution_score(solution)["Cost"]
-
-        # Applying the sequence
-        while (
-            self.llh_names[operator_number] != "End"
-            and self.agent.getNewState()[0] < self.max_sequence_length
-        ):
-            # Apply operator
-            new_solution = self.llh_funcs[self.llh_names[operator_number]](self.data, solution)
-
-            # Add the operator used to the new_solution
-            new_solution["operator"] = self.llh_names[operator_number]
-
-            # New state is now length of the sequence and last LLH chosen
-            self.agent.setNewState(
-                (self.agent.getCurrentState()[0] + 1, operator_number)
-            )
-
-            # evaluate new solution score
-            new_score = self.solution_score(new_solution)["Cost"]
-
-            # evaluate reward = move in score for qlearner
-            your_mums_reward = current_score - new_score  # min(max(,0),1)
-
-            # Q-learning update
-            self.agent.QLearningUpdate(action=operator_number, reward=your_mums_reward)
-
-            # New state now becomes the current state
-            self.agent.setCurrentState(self.agent.getNewState())
-
-            current_score = new_score
-
-            # self.episode += 1
-
-            explore_prob = self.min_explore + (
-                self.max_explore - self.min_explore
-            ) * np.exp(-self.explore_decay_rate * self.episode)
-
-            # apply the epsilon-greedy policy again
-            if np.random.uniform() < explore_prob:
-                # Explore Randomly
-                # Note!! this time we can choose 0 to exit out of the LLH sequence
-                operator_number = self.llh_dict[rd.choices(self.llh_names)[0]]
-                # update new state with sequence length+1 and next used operator
-                self.agent.setNewState(
-                    (self.agent.getCurrentState()[0] + 1, operator_number)
-                )
-            else:
-                # Exploit best action
-                operator_number = self.agent.getBestAction()
-                # update new state with sequence length+1 and next used operator
-                self.agent.setNewState(
-                    (self.agent.getCurrentState()[0] + 1, operator_number)
-                )
-
-            self.NVisits[self.agent.getCurrentState() + (operator_number,)] += 1
-
-            # find dynamic learning rate
-            self.agent.setLearnRate(
-                1 / self.NVisits[self.agent.getCurrentState() + (operator_number,)]
-            )
-
-        # Return final solution
-        return new_solution
-
-    def mcrl_solution_adjustment(self, solution):
+    def choose_operator(self, table, position, previous, explore_prob):
         """
-        Takes self and solution as input, applies an operator and returns new solution.
+        Epsilon-greedy choice of the next operator from a table of values.
+        "End" cannot be the first operator. Ties are broken at random, so an
+        untrained table does not always return the first operator.
         """
+        actions = [
+            a
+            for a in range(len(self.llh_names))
+            if not (position == 0 and a == self.end_index)
+        ]
+        if rd.random() < explore_prob:
+            return rd.choice(actions)
+        values = table[position, previous, actions]
+        best = [a for a, v in zip(actions, values) if v == values.max()]
+        return rd.choice(best)
 
-        new_solution = solution
-        number_of_low_level_heuristics = len(self.llh_names)
+    def choose_sequence(self):
+        """
+        Chooses one candidate's operator sequence in the parent process.
 
-        # epsilon-Greedy policy for picking actions dervied from Q
-        # Magic number here - can be changed and switched to a better regime
-        # explore_prob = 0.1
+        Q-learner: up to sequence_length operators, stopped early if "End" is
+        chosen ("End" is kept in the sequence so that it can be learned).
+        MCRL: exactly sequence_length operators.
 
+        Choosing the whole sequence up front gives the same choices as
+        choosing step by step: an update at position k changes the values of
+        state (k, previous), while the choice at position k + 1 reads state
+        (k + 1, operator k).
+        """
         self.episode += 1
-
-        # Update explore probability
-        explore_prob = self.min_explore + (
-            self.max_explore - self.min_explore
-        ) * np.exp(-self.explore_decay_rate * self.episode)
-
-        # creates empty sequence of operators (dummy first operator - will not be applied)
-        sequence_of_operators = [number_of_low_level_heuristics + 1]
-
-        # e.g. decaying epslion-greedy, UCB (Book: warren B. Powell Approximate Dynamic Programming has some more in)
-        if np.random.uniform() < explore_prob:
-            # Explore Randomly
-            operator_number = self.llh_dict[rd.choices(self.llh_names)[0]]
+        explore_prob = self.explore_probability()
+        if self.heuristic_selection == "qlearner":
+            table = self.agent.getQTable()
         else:
-            # Exploit best action
-            operator_number = np.argmax(
-                self.mc_table[0, number_of_low_level_heuristics + 1, :]
-            )
-        sequence_of_operators.append(operator_number)
+            table = self.mc_table
 
-        self.NVisits[0, sequence_of_operators[0], sequence_of_operators[1]] += 1
+        sequence = []
+        previous = self.start_index
+        for position in range(self.max_sequence_length):
+            operator = self.choose_operator(table, position, previous, explore_prob)
+            sequence.append(operator)
+            if operator == self.end_index:
+                break
+            previous = operator
+        return sequence
 
-        # Fixed-length sequences: MCRL has no "End" action (only the Q-learner does)
-        while len(sequence_of_operators) < self.max_sequence_length:
-            # e.g. decaying epslion-greedy, UCB (Book: warren B. Powell Approximate Dynamic Programming has some more in)
-            if np.random.uniform() < explore_prob:
-                # Explore Randomly
-                operator_number = self.llh_dict[rd.choices(self.llh_names)[0]]
-            else:
-                # Exploit best action
-                operator_number = np.argmax(
-                    self.mc_table[
-                        len(sequence_of_operators), sequence_of_operators[-1], :
-                    ]
+    def apply_sequence(self, solution, sequence, seed):
+        """
+        Runs in a pool worker. Applies the sequence and scores the solution
+        before the first operator and after each one. Learning happens in
+        the parent, from the returned scores.
+        """
+        rd.seed(seed)
+        step_scores = [self.solution_score(solution)["Cost"]]
+        applied = []
+        for operator in sequence:
+            if operator == self.end_index:
+                break
+            name = self.llh_names[operator]
+            solution = self.llh_funcs[name](self.data, solution)
+            step_scores.append(self.solution_score(solution)["Cost"])
+            applied.append(name)
+        solution["operator"] = str(applied)
+        return solution, step_scores
+
+    def step_reward(self, score_before, score_after):
+        """
+        Reward for one operator: the fall in penalised cost, as before.
+        Infeasible intermediate solutions make this swing by up to 1e9
+        (e.g. remove_nurse_room then add_nurse_room), which dominates the
+        tables. The 1.0 starting Q-value was chosen for a 0-1 reward
+        (1 if the operator improved the solution), which would be:
+            return 1.0 if score_after < score_before else 0.0
+        """
+        return score_before - score_after
+
+    def learn_from_sequence(self, sequence, step_scores):
+        """
+        Updates the tables in the parent process. The reward for an operator
+        is the fall in the penalised cost (cost + 1000 * violations) it
+        caused, and "End" has reward 0.
+        """
+        rewards = [
+            self.step_reward(step_scores[k], step_scores[k + 1])
+            for k in range(len(step_scores) - 1)
+        ]
+        previous_ops = [self.start_index] + sequence[:-1]
+
+        if self.heuristic_selection == "qlearner":
+            q_table = self.agent.getQTable()
+            discount = self.agent.getDiscountFactor()
+            for k, operator in enumerate(sequence):
+                state_action = (k, previous_ops[k], operator)
+                if operator == self.end_index:
+                    target = 0.0  # terminal
+                elif k == self.max_sequence_length - 1:
+                    target = rewards[k]  # terminal: no position k + 1
+                else:
+                    target = rewards[k] + discount * q_table[k + 1, operator, :].max()
+                self.NVisits[state_action] += 1
+                learn_rate = 1 / self.NVisits[state_action]
+                q_table[state_action] += learn_rate * (target - q_table[state_action])
+        else:
+            # Every-visit Monte Carlo with no discounting: the return from
+            # position k is the sum of the rewards from k to the end
+            future_return = 0.0
+            for k in reversed(range(len(sequence))):
+                future_return += rewards[k]
+                state_action = (k, previous_ops[k], sequence[k])
+                self.NVisits[state_action] += 1
+                self.returns[state_action] += future_return
+                self.mc_table[state_action] = (
+                    self.returns[state_action] / self.NVisits[state_action]
                 )
-
-            sequence_of_operators.append(operator_number)
-
-        # Hold current score to evaluate reward later on
-        current_score = self.solution_check(solution)["Cost"]
-        original_score = current_score
-
-        # Applying the sequence
-        for operator in range(1, len(sequence_of_operators)):
-            operator_number = sequence_of_operators[operator]
-
-            # Apply operator
-            new_solution = self.llh_funcs[self.llh_names[operator_number]](self.data, solution)
-
-            # Add the operator used to the new_solution
-            new_solution["operator"] = self.llh_names[operator_number]
-
-            # evaluate new solution score
-            new_score = self.solution_check(new_solution)["Cost"]
-
-            # evaluate reward = move in score for qlearner
-            your_mums_reward = current_score - new_score  # min(,1)max(,0)
-
-            # update returns
-            for i in range(operator):
-                self.returns[
-                    i, sequence_of_operators[i], sequence_of_operators[i + 1]
-                ] += your_mums_reward
-
-            current_score = new_score
-
-            self.NVisits[
-                operator - 1, sequence_of_operators[operator - 1], operator_number
-            ] += 1
-
-        # Monte Carlo RL update
-        for operator in range(len(sequence_of_operators) - 1):
-            triple = (
-                operator,
-                sequence_of_operators[operator],
-                sequence_of_operators[operator + 1],
-            )
-
-            self.mc_table[triple] = self.returns[triple] / self.NVisits[triple]
-
-        # Return final solution
-
-        return new_solution
