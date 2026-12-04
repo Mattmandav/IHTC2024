@@ -14,4 +14,4 @@ if [ ! -d $DIRECTORY ]; then
   mkdir $DIRECTORY
 fi
 
-srun python ~/IHTC2024/run_storm.py $DIRECTORY
+srun --cpus-per-task=$SLURM_CPUS_PER_TASK python ~/IHTC2024/run_storm.py $DIRECTORY

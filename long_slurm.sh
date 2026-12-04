@@ -21,4 +21,4 @@
 
 cd "$SLURM_SUBMIT_DIR"
 
-srun uv run run_long.py
+srun --cpus-per-task=$SLURM_CPUS_PER_TASK uv run run_long.py

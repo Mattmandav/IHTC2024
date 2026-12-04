@@ -10,4 +10,4 @@ if [ ! -d $DIRECTORY ]; then
   mkdir $DIRECTORY
 fi
 
-srun uv run ~/run_public.py $DIRECTORY
+srun --cpus-per-task=$SLURM_CPUS_PER_TASK uv run ~/run_public.py $DIRECTORY

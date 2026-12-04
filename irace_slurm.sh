@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH -J IHTC_IRACE
 #SBATCH -c 4
-#SBATCH --array=1-27%14
+#SBATCH --array=1-27%20
 #SBATCH -o ../output_ihtc_irace/%A_%a.out
 #SBATCH --mail-user=a.d.page@lancaster.ac.uk
 #SBATCH --mail-type=end
@@ -24,4 +24,4 @@ REPO=~/IHTC2024
 cd $REPO
 
 export PATH="$HOME/.local/bin:$PATH"
-srun uv run run_irace.py $SLURM_ARRAY_TASK_ID
+srun --cpus-per-task=$SLURM_CPUS_PER_TASK uv run run_irace.py $SLURM_ARRAY_TASK_ID

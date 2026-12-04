@@ -10,4 +10,4 @@ if [ ! -d $DIRECTORY ]; then
   mkdir $DIRECTORY
 fi
 
-srun uv run ~/PATH_TO_STORM.py $DIRECTORY $SLURM_ARRAY_TASK_ID
+srun --cpus-per-task=$SLURM_CPUS_PER_TASK uv run ~/PATH_TO_STORM.py $DIRECTORY $SLURM_ARRAY_TASK_ID

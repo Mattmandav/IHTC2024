@@ -9,4 +9,4 @@
 
 DIRECTORY='./data/solutions/solutions_over_time'
 
-srun uv run ~/IHTC2024_R2/run_save_over_time.py $DIRECTORY $SLURM_ARRAY_TASK_ID
+srun --cpus-per-task=$SLURM_CPUS_PER_TASK uv run ~/IHTC2024_R2/run_save_over_time.py $DIRECTORY $SLURM_ARRAY_TASK_ID
