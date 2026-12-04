@@ -6,7 +6,6 @@
 #SBATCH --mail-user=a.d.page@lancaster.ac.uk
 #SBATCH --mail-type=end
 #SBATCH --exclude=blackett
-#SBATCH --time=8-00:00:00
 
 # r_sa_ours on all instances for 2 hours per run on 4 cores, recording
 # iterations, improving iterations and the best cost over time, to compare
