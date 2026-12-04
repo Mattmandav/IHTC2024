@@ -1,14 +1,20 @@
 """
 Results for every instance (public, hidden and supplementary) and every
 selection/acceptance configuration, using our heuristics and the tuned
-parameters in irace_results/. One call runs one replication.
+parameters in irace_results/. One call runs one replication, or one part of
+it with --parts.
 
-On STORM, instances_slurm.sh runs it as a job array: array task R runs
-replication R with seed R, so the array size sets the number of replications.
+On STORM, instances_slurm.sh runs it as a job array. Without --parts, array
+task R runs replication R with seed R, so the array size sets the number of
+replications. With --parts K, each replication is split into K parts so more
+cores can share it: array task T runs part (T-1) % K + 1 of replication
+(T-1) // K + 1, so the array size is replications x K. Parts take every K-th
+job, so they are balanced across instances and configurations.
 
 By hand, from the repo root:
-    uv run run_instances.py 3              run replication 3
-    uv run run_instances.py 3 --dry-run    list its jobs and estimated hours
+    uv run run_instances.py 3                       run replication 3
+    uv run run_instances.py 3 --dry-run             list its jobs and estimated hours
+    uv run run_instances.py 14 --parts 11 --dry-run task 14: replication 2, part 3
 
 Output, per configuration and replication:
     data/solutions/<cores>core/<method>/rep<RR>/sol_<instance>.json
@@ -184,19 +190,24 @@ if __name__ == "__main__":
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "replication", nargs="?", type=int,
-        help="replication number (default: the SLURM array task ID)",
+        "task", nargs="?", type=int,
+        help="task number: the replication, or with --parts see above "
+             "(default: the SLURM array task ID)",
     )
+    parser.add_argument("--parts", type=int, default=1,
+                        help="split each replication into this many parts (default 1)")
     parser.add_argument("--dry-run", action="store_true", help="list the jobs and stop")
     args = parser.parse_args()
 
-    rep = args.replication
-    if rep is None:
+    task = args.task
+    if task is None:
         if "SLURM_ARRAY_TASK_ID" not in os.environ:
-            parser.error("give a replication number, or run inside a SLURM array")
-        rep = int(os.environ["SLURM_ARRAY_TASK_ID"])
-    if rep < 1:
-        parser.error("replications are numbered from 1")
+            parser.error("give a task number, or run inside a SLURM array")
+        task = int(os.environ["SLURM_ARRAY_TASK_ID"])
+    if task < 1 or args.parts < 1:
+        parser.error("tasks and parts are numbered from 1")
+    rep = (task - 1) // args.parts + 1
+    part = (task - 1) % args.parts + 1
     cores = int(os.environ.get("SLURM_CPUS_PER_TASK", 4))
 
     # Fail early on anything missing, before hours of runs
@@ -210,7 +221,7 @@ if __name__ == "__main__":
         sys.exit("Validator not found at {}. Compile it first.".format(VALIDATOR))
     params = {(s, a): tuned_params(s, a) for s in SELECTIONS for a in ACCEPTANCES}
 
-    jobs = []
+    all_jobs = []
     for set_name, (instances, time_limit) in INSTANCE_SETS.items():
         for instance in instances:
             for selection in SELECTIONS:
@@ -219,13 +230,17 @@ if __name__ == "__main__":
                         SOLUTION_FOLDER, "{}core".format(cores),
                         method_id(selection, acceptance), "rep{:02d}".format(rep),
                     )
-                    if os.path.isfile(os.path.join(folder, "result_{}.json".format(instance))):
-                        continue
-                    jobs.append((instance, time_limit, selection, acceptance, folder))
+                    all_jobs.append((instance, time_limit, selection, acceptance, folder))
+
+    # Split before skipping finished jobs, so each part always gets the same jobs
+    jobs = [
+        j for j in all_jobs[part - 1::args.parts]
+        if not os.path.isfile(os.path.join(j[4], "result_{}.json".format(j[0])))
+    ]
 
     hours = sum(j[1] for j in jobs) / 3600
-    print("Replication {} (seed {}), {} cores: {} jobs to run, about {:.0f} h".format(
-        rep, rep, cores, len(jobs), hours))
+    print("Replication {} (seed {}), part {} of {}, {} cores: {} jobs to run, about {:.0f} h".format(
+        rep, rep, part, args.parts, cores, len(jobs), hours))
 
     for n, (instance, time_limit, selection, acceptance, folder) in enumerate(jobs, start=1):
         p = params[(selection, acceptance)]

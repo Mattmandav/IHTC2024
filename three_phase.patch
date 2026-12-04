@@ -1,0 +1,290 @@
+diff --git a/instances_slurm.sh b/instances_slurm.sh
+index ad94238..dec4e6d 100644
+--- a/instances_slurm.sh
++++ b/instances_slurm.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ #SBATCH -J IHTC_INSTANCES
+ #SBATCH -c 4
+-#SBATCH --array=1-10
++#SBATCH --array=1-110%22
+ #SBATCH -o ../output_ihtc_instances/%A_%a.out
+ #SBATCH --mail-user=a.d.page@lancaster.ac.uk
+ #SBATCH --mail-type=end
+@@ -9,8 +9,12 @@
+ 
+ # Results for all instances and all selection/acceptance configurations, our
+ # heuristics, tuned parameters from irace_results/.
+-# Array task R runs replication R (seed R), so --array=1-20 gives 20
+-# replications. Cores come from -c and are part of the output folder name
++# Each replication is split into PARTS parts so the runs can share more cores:
++# array task T runs part (T-1) % PARTS + 1 of replication (T-1) // PARTS + 1,
++# with seed = replication. So the array size is replications x PARTS:
++# --array=1-110 with PARTS=11 is 10 replications. 110 tasks of about 12.8 h,
++# 22 at a time (88 cores), take 5 waves, about 64 h.
++# Cores come from -c and are part of the output folder name
+ # (data/solutions/4core/...), so a run with -c 1 or -c 10 doesn't overwrite it.
+ #
+ # Submit from the repo root:
+@@ -18,6 +22,8 @@
+ #   sbatch instances_slurm.sh
+ # Resubmitting skips jobs that already have results.
+ 
++PARTS=11
++
+ cd "$SLURM_SUBMIT_DIR"
+ 
+-srun --cpus-per-task=$SLURM_CPUS_PER_TASK uv run run_instances.py
++srun --cpus-per-task=$SLURM_CPUS_PER_TASK uv run run_instances.py --parts $PARTS
+diff --git a/run_instances.py b/run_instances.py
+index aec9695..788b206 100644
+--- a/run_instances.py
++++ b/run_instances.py
+@@ -1,14 +1,20 @@
+ """
+ Results for every instance (public, hidden and supplementary) and every
+ selection/acceptance configuration, using our heuristics and the tuned
+-parameters in irace_results/. One call runs one replication.
++parameters in irace_results/. One call runs one replication, or one part of
++it with --parts.
+ 
+-On STORM, instances_slurm.sh runs it as a job array: array task R runs
+-replication R with seed R, so the array size sets the number of replications.
++On STORM, instances_slurm.sh runs it as a job array. Without --parts, array
++task R runs replication R with seed R, so the array size sets the number of
++replications. With --parts K, each replication is split into K parts so more
++cores can share it: array task T runs part (T-1) % K + 1 of replication
++(T-1) // K + 1, so the array size is replications x K. Parts take every K-th
++job, so they are balanced across instances and configurations.
+ 
+ By hand, from the repo root:
+-    uv run run_instances.py 3              run replication 3
+-    uv run run_instances.py 3 --dry-run    list its jobs and estimated hours
++    uv run run_instances.py 3                       run replication 3
++    uv run run_instances.py 3 --dry-run             list its jobs and estimated hours
++    uv run run_instances.py 14 --parts 11 --dry-run task 14: replication 2, part 3
+ 
+ Output, per configuration and replication:
+     data/solutions/<cores>core/<method>/rep<RR>/sol_<instance>.json
+@@ -184,19 +190,24 @@ if __name__ == "__main__":
+         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+     )
+     parser.add_argument(
+-        "replication", nargs="?", type=int,
+-        help="replication number (default: the SLURM array task ID)",
++        "task", nargs="?", type=int,
++        help="task number: the replication, or with --parts see above "
++             "(default: the SLURM array task ID)",
+     )
++    parser.add_argument("--parts", type=int, default=1,
++                        help="split each replication into this many parts (default 1)")
+     parser.add_argument("--dry-run", action="store_true", help="list the jobs and stop")
+     args = parser.parse_args()
+ 
+-    rep = args.replication
+-    if rep is None:
++    task = args.task
++    if task is None:
+         if "SLURM_ARRAY_TASK_ID" not in os.environ:
+-            parser.error("give a replication number, or run inside a SLURM array")
+-        rep = int(os.environ["SLURM_ARRAY_TASK_ID"])
+-    if rep < 1:
+-        parser.error("replications are numbered from 1")
++            parser.error("give a task number, or run inside a SLURM array")
++        task = int(os.environ["SLURM_ARRAY_TASK_ID"])
++    if task < 1 or args.parts < 1:
++        parser.error("tasks and parts are numbered from 1")
++    rep = (task - 1) // args.parts + 1
++    part = (task - 1) % args.parts + 1
+     cores = int(os.environ.get("SLURM_CPUS_PER_TASK", 4))
+ 
+     # Fail early on anything missing, before hours of runs
+@@ -210,7 +221,7 @@ if __name__ == "__main__":
+         sys.exit("Validator not found at {}. Compile it first.".format(VALIDATOR))
+     params = {(s, a): tuned_params(s, a) for s in SELECTIONS for a in ACCEPTANCES}
+ 
+-    jobs = []
++    all_jobs = []
+     for set_name, (instances, time_limit) in INSTANCE_SETS.items():
+         for instance in instances:
+             for selection in SELECTIONS:
+@@ -219,13 +230,17 @@ if __name__ == "__main__":
+                         SOLUTION_FOLDER, "{}core".format(cores),
+                         method_id(selection, acceptance), "rep{:02d}".format(rep),
+                     )
+-                    if os.path.isfile(os.path.join(folder, "result_{}.json".format(instance))):
+-                        continue
+-                    jobs.append((instance, time_limit, selection, acceptance, folder))
++                    all_jobs.append((instance, time_limit, selection, acceptance, folder))
++
++    # Split before skipping finished jobs, so each part always gets the same jobs
++    jobs = [
++        j for j in all_jobs[part - 1::args.parts]
++        if not os.path.isfile(os.path.join(j[4], "result_{}.json".format(j[0])))
++    ]
+ 
+     hours = sum(j[1] for j in jobs) / 3600
+-    print("Replication {} (seed {}), {} cores: {} jobs to run, about {:.0f} h".format(
+-        rep, rep, cores, len(jobs), hours))
++    print("Replication {} (seed {}), part {} of {}, {} cores: {} jobs to run, about {:.0f} h".format(
++        rep, rep, part, args.parts, cores, len(jobs), hours))
+ 
+     for n, (instance, time_limit, selection, acceptance, folder) in enumerate(jobs, start=1):
+         p = params[(selection, acceptance)]
+diff --git a/submit_all.sh b/submit_all.sh
+index 7f4285b..6551739 100644
+--- a/submit_all.sh
++++ b/submit_all.sh
+@@ -1,45 +1,49 @@
+ #!/bin/bash
+-# Submits every experiment to SLURM in the right order, never using more than
+-# 90 cores at once. Array throttles (%N) are set here, on the command line,
+-# where they override the #SBATCH --array lines, so the core budget is all in
+-# one place.
+-#                                                       cores   ~hours from start
+-# Phase 1, tuning
+-#   irace tuning   27 tasks x 4 cores, 14 at a time        56     0 - 100
+-#   IMADA runs     10 tasks x 4 cores,  6 at a time        24     0 - 31
+-#     27 tasks take two waves whether 14 or 20 run at once, so %14 costs
++# Submits every experiment to SLURM in three phases, never using more than 90
++# cores at once. Array throttles (%N) are set here, on the command line, where
++# they override the #SBATCH --array lines, so the core budget is all in one
++# place.
++#                                                         cores   ~hours from start
++# Phase 1, tuning and IMADA
++#   irace tuning   27 tasks x 4 cores, 14 at a time          56     0 - 100
++#   IMADA runs     10 tasks x 4 cores,  6 at a time          24     0 - 31
++#     27 tasks take two waves whether 14 or 22 run at once, so %14 costs
+ #     nothing and frees 24 cores for IMADA.
+ #
+-# Phase 2, after all tuning succeeds (and IMADA has ended)
+-#   2-hour runs    10 tasks x 4 cores, all at once         40   100 - 288
+-#   main runs      10 tasks x 4 cores, all at once         40   100 - 240
+-#   1 core         10 tasks x 1 core, all at once          10   100 - 116
+-#   10 cores       10 tasks x 10 cores, 1 at a time        10   116 - 271  (after 1 core)
+-#   pools          30 tasks x 4 cores, 10 at a time        40   240 - 286  (after main runs)
++# Phase 2, main runs, after all tuning succeeds (and IMADA has ended)
++#   main runs      110 tasks x 4 cores, 22 at a time         88   100 - 165
++#     10 replications, each split into 11 parts (PARTS in instances_slurm.sh),
++#     about 12.8 h per task, 5 waves.
+ #
+-# Peak: 56 + 24 = 80 in phase 1, 40 + 40 + 10 in phase 2, so 90.
+-# Everything takes about 288 h (12 days) if the cores are free; the 2-hour
+-# runs are the last to finish.
++# Phase 3, everything else, after the main runs
++#   pools          30 tasks x 4 cores, 10 at a time          40   165 - 212
++#   2-hour runs    10 tasks x 4 cores, all at once           40   165 - 353
++#   1 core         10 tasks x 1 core, all at once            10   165 - 181
++#   10 cores       10 tasks x 10 cores, 5 at a time          50   212 - 243  (after pools and 1 core)
+ #
+-# Choose the configurations before they are needed. Each script is read when
+-# its job starts, not now:
+-#   - Our-move-pool tuning (tasks 1-9) ends with the first wave, about 50 h
+-#     in. Before phase 2 starts (about 100 h in), set SELECTION, ACCEPTANCE
+-#     in run_cores.py and run_long.py to the best pair for our move pool.
+-#   - Before the pools start (about 240 h in), set POOLS in run_pools.py.
++# Peak: 80 in phase 1, 88 in phase 2, 90 in phase 3.
++#
++# Choose the configurations before phase 3 (about 165 h in). Each script is
++# read when its job starts, not now:
++#   - SELECTION, ACCEPTANCE in run_cores.py and run_long.py: the best pair
++#     for our move pool (its tuning, tasks 1-9, ends about 50 h in).
++#   - POOLS in run_pools.py: the best pair for each move pool.
+ #
+ # The pools follow the main runs because their "ours" tasks reuse the main
+ # results instead of rerunning them.
+ #
+ # A job that waits for another to end uses afterany, so one failed task does
+-# not stall the rest. Jobs that use tuned parameters need all the tuning to
+-# have succeeded (afterok): if a tuning task fails, those jobs never start
+-# (squeue shows "DependencyNeverSatisfied"). Fix it, then cancel the pending
+-# jobs and run this script again.
++# not stall the rest. The main runs need all the tuning to have succeeded
++# (afterok): if a tuning task fails, they never start (squeue shows
++# "DependencyNeverSatisfied"). Fix it, then cancel the pending jobs and run
++# this script again with --after.
+ #
+ # Run from the repo root on the login node:
+-#   bash submit_all.sh            submit everything
+-#   bash submit_all.sh --dry-run  print the sbatch commands only
++#   bash submit_all.sh                         submit everything
++#   bash submit_all.sh --after IRACE IMADA     phases 2 and 3 only, after
++#                                              already submitted tuning and
++#                                              IMADA jobs with these IDs
++#   add --dry-run to either to print the sbatch commands only
+ #
+ # Before running (once): uv sync, build the IMADA bridge, build the IMADA
+ # solver (imada_solver/build.sh) and compile bin/IHTP_Validator.
+@@ -48,11 +52,23 @@ set -euo pipefail
+ cd "$(dirname "$0")"
+ 
+ DRY_RUN=0
+-[ "${1:-}" = "--dry-run" ] && DRY_RUN=1
++irace=""
++imada=""
++while [ $# -gt 0 ]; do
++    case "$1" in
++        --dry-run) DRY_RUN=1; shift ;;
++        --after)
++            [ $# -ge 3 ] || { echo "usage: bash submit_all.sh --after IRACE_JOB_ID IMADA_JOB_ID"; exit 1; }
++            irace="$2"; imada="$3"; shift 3 ;;
++        *) echo "unknown argument: $1"; exit 1 ;;
++    esac
++done
+ 
+ # Every run script skips jobs that already have a result file, so old results
+-# would be silently kept. Refuse to start until they are moved aside.
+-if [ -d data/solutions ] && [ -n "$(find data/solutions -name 'result_*.json' -print -quit)" ]; then
++# would be silently kept. Refuse to start until they are moved aside. (Not
++# checked with --after: the IMADA job may already be writing results.)
++if [ -z "$irace" ] && [ -d data/solutions ] && \
++   [ -n "$(find data/solutions -name 'result_*.json' -print -quit)" ]; then
+     echo "data/solutions already holds results, which would be skipped, not rerun."
+     echo "Move them aside first, e.g.:  mv data/solutions data/solutions_old_$(date +%Y%m%d)"
+     exit 1
+@@ -73,25 +89,27 @@ submit() {
+ }
+ 
+ # Phase 1: 56 + 24 = 80 cores
+-irace=$(submit --array=1-27%14 irace_slurm.sh)
+-imada=$(submit --array=1-10%6 imada_slurm.sh)
++if [ -z "$irace" ]; then
++    irace=$(submit --array=1-27%14 irace_slurm.sh)
++    imada=$(submit --array=1-10%6 imada_slurm.sh)
++fi
++
++# Phase 2: 88 cores (110 tasks = 10 replications x PARTS=11 in instances_slurm.sh)
++instances=$(submit --dependency=afterok:$irace,afterany:$imada --array=1-110%22 instances_slurm.sh)
+ 
+-# Phase 2: 40 + 40 + 10 = 90 cores
+-after_phase1="afterok:$irace,afterany:$imada"
+-long=$(submit --dependency=$after_phase1 --array=1-10 long_slurm.sh)
+-instances=$(submit --dependency=$after_phase1 --array=1-10 instances_slurm.sh)
+-cores1=$(submit --dependency=$after_phase1 -c 1 --array=1-10 cores_slurm.sh)
+-cores10=$(submit --dependency=afterok:$irace,afterany:$cores1 -c 10 --array=1-10%1 cores_slurm.sh)
+-pools=$(submit --dependency=afterok:$irace,afterany:$instances --array=1-30%10 pools_slurm.sh)
++# Phase 3: 40 + 40 + 10 = 90 cores, then 40 + 50 once the pools and 1 core end
++pools=$(submit --dependency=afterany:$instances --array=1-30%10 pools_slurm.sh)
++long=$(submit --dependency=afterany:$instances --array=1-10 long_slurm.sh)
++cores1=$(submit --dependency=afterany:$instances -c 1 --array=1-10 cores_slurm.sh)
++cores10=$(submit --dependency=afterany:$pools,afterany:$cores1 -c 10 --array=1-10%5 cores_slurm.sh)
+ 
+ echo "Submitted:"
+-echo "  irace tuning     $irace   (56 cores)"
+-echo "  IMADA runs       $imada   (24 cores)"
+-echo "  2-hour runs      $long   (40 cores, after all tuning)"
+-echo "  main runs        $instances   (40 cores, after all tuning)"
+-echo "  cores, 1 core    $cores1   (10 cores, after all tuning)"
+-echo "  cores, 10 cores  $cores10   (10 cores, after $cores1)"
+-echo "  move pools       $pools   (40 cores, after $instances)"
+-echo "Before phase 2 (about 100 h in): set SELECTION, ACCEPTANCE in run_cores.py and run_long.py."
+-echo "Before the pools (about 240 h in): set POOLS in run_pools.py."
++echo "  Phase 1  irace tuning     $irace   (56 cores)"
++echo "           IMADA runs       $imada   (24 cores)"
++echo "  Phase 2  main runs        $instances   (88 cores, after $irace and $imada)"
++echo "  Phase 3  move pools       $pools   (40 cores, after $instances)"
++echo "           2-hour runs      $long   (40 cores, after $instances)"
++echo "           cores, 1 core    $cores1   (10 cores, after $instances)"
++echo "           cores, 10 cores  $cores10   (50 cores, after $pools and $cores1)"
++echo "Before phase 3: set SELECTION, ACCEPTANCE in run_cores.py and run_long.py, and POOLS in run_pools.py."
+ echo "Check with: squeue -u \$USER"
