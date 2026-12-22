@@ -1,5 +1,6 @@
 debug/*
 data/individual_costs/*
+data/greedy_cycles/*
 data/instances/*
 data/solutions/*
 data/plots/*
