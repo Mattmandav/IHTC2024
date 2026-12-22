@@ -67,8 +67,10 @@ instances where every run of the three core counts was feasible. Positive
 means a higher (worse) cost than with 4 cores. The last column counts the
 instances where the mean cost was lower than with 4 cores.
 
-The first-feasible table compares the average time to the first feasible
-solution and its cost, over all instances. For SDU-IMADA these are
+The first-feasible table compares, over all instances, the average time to
+the first feasible solution, how often each gives the lower-cost start
+("Best start", comparing our start with SDU-IMADA's mean on each instance),
+and the median per-instance gap (ours - SDU-IMADA) / SDU-IMADA x 100. For SDU-IMADA these are
 first_feasible_seconds and first_feasible_cost in
 data/solutions/4core/imada/rep<RR>/result_<instance>.json (the earliest of
 its four threads, timed from the start of its search), averaged over its runs
@@ -76,7 +78,7 @@ and then over instances. For our framework they are the greedy start's
 seconds and cost in data/greedy_cycles/<instance>_seed1.json: the same for
 every method and seed, since the construction is deterministic. Records
 without a cost come from before it was recorded: rerun record_greedy.py.
-Averages use only instances where both found a feasible solution; the last
+These use only instances where both found a feasible solution; the last
 column counts instances where each did.
 
 A competition best that is missing, or that the validator finds infeasible,
@@ -794,10 +796,17 @@ def first_feasible_table():
     both = [i for i in all_instances if i in ours and i in imada_mean]
     if not both:
         sys.exit("No instance where both SDU-IMADA and our greedy start found a feasible solution")
+    wins = {"SDU-IMADA": sum(imada_mean[i][1] < ours[i][1] for i in both),
+            "Ours": sum(ours[i][1] < imada_mean[i][1] for i in both)}
+    ties = len(both) - wins["SDU-IMADA"] - wins["Ours"]
+    gaps = sorted(100 * (ours[i][1] - imada_mean[i][1]) / imada_mean[i][1] for i in both)
+    middle = len(gaps) // 2
+    median_gap = gaps[middle] if len(gaps) % 2 else (gaps[middle - 1] + gaps[middle]) / 2
     cells = {}
     for label, source in (("SDU-IMADA", imada_mean), ("Ours", ours)):
         cells[label] = [seconds(sum(source[i][0] for i in both) / len(both)),
-                        str(int(round(sum(source[i][1] for i in both) / len(both))))]
+                        "{} of {}".format(wins[label], len(both)),
+                        percent(100 + median_gap, 100) if label == "Ours" else "--"]
     n = len(all_instances)
     found = {"SDU-IMADA": sum(i in imada_mean for i in all_instances),
              "Ours": sum(i in ours for i in all_instances)}
@@ -806,11 +815,15 @@ def first_feasible_table():
         for label in ("SDU-IMADA", "Ours")]
 
     only_imada = [i for i in all_instances if i in imada_mean and i not in ours]
-    caption = ("Average time to the first feasible solution and its average cost, for the SDU-IMADA "
-               "solver (earliest of its four threads, from the start of its search, mean of its runs) "
-               "and our greedy start (deterministic, so the same for every method and run), over the "
-               "{} instances where both found a feasible solution. The last column counts the instances "
-               "where each found one.".format(len(both)))
+    caption = ("First feasible solution of the SDU-IMADA solver (earliest of its four threads, from "
+               "the start of its search, mean of its runs) and our greedy start (deterministic, so the "
+               "same for every method and run), over the {} instances where both found one: the average "
+               "time to find it, the number of instances where each gave the lower-cost start, and the "
+               "median percentage difference in cost between our start and SDU-IMADA's (positive: ours "
+               "is higher). The last column counts the instances where each found a feasible "
+               "solution.".format(len(both)))
+    if ties:
+        caption += " Equal cost on {} instance{}.".format(ties, "" if ties == 1 else "s")
     if only_imada:
         caption += " Only SDU-IMADA found one for {}.".format(", ".join(tex(i) for i in only_imada))
     return "\n".join([
@@ -819,9 +832,9 @@ def first_feasible_table():
         "\\begin{center}",
         "\\centering",
         "\\caption{{\\hilB{{{}}}\\label{{tab:first_feasible}}}} ".format(caption),
-        "\\begin{tabular*}{\\textwidth}{@{\\extracolsep{\\fill}}l|ccc@{\\extracolsep{\\fill}}}",
+        "\\begin{tabular*}{\\textwidth}{@{\\extracolsep{\\fill}}l|cccc@{\\extracolsep{\\fill}}}",
         "\\toprule",
-        "    Method & Time (s) & Cost & Feasible found \\\\",
+        "    Method & Time (s) & Best start & Median gap & Feasible found \\\\",
         "\\midrule ",
     ] + rows + [
         "\\botrule",
