@@ -73,3 +73,20 @@ i30 & \textbf{38039} & 65641 & 64639 & 64185 & m30 & \textbf{32844} & 102502 & 1
 \end{tabular*}
 \end{center}
 \end{table*}
+
+
+% FIRST FEASIBLE SOLUTION
+\begin{table*}[ht]
+\begin{center}
+\centering
+\caption{\hilB{Average time to the first feasible solution and its average cost, for the SDU-IMADA solver (earliest of its four threads, from the start of its search, mean of its runs) and our greedy start (deterministic, so the same for every method and run), over the 91 instances where both found a feasible solution. The last column counts the instances where each found one. Only SDU-IMADA found one for small05, small06.}\label{tab:first_feasible}} 
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}l|ccc@{\extracolsep{\fill}}}
+\toprule
+    Method & Time (s) & Cost & Feasible found \\
+\midrule 
+    SDU-IMADA & 63 & 66453 & 93 of 93 \\
+    Ours (greedy start) & 0.0082 & 79664 & 91 of 93 \\
+\botrule
+\end{tabular*}
+\end{center}
+\end{table*}

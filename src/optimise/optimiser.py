@@ -16,6 +16,11 @@ from src.policies import qlearner
 from src.policies import acceptance
 from src.utils.plotter import solution_summary
 
+# The IHTP validator. On Windows the .exe build is used if it is in bin/.
+VALIDATOR = "./bin/IHTP_Validator"
+if os.name == "nt" and os.path.isfile(os.path.join("bin", "IHTP_Validator.exe")):
+    VALIDATOR = os.path.join("bin", "IHTP_Validator.exe")
+
 
 # Main optimisation function
 def main(
@@ -298,21 +303,40 @@ class Optimiser:
     def setStartTime(self, time):
         self.start_time = time
 
+    def run_validator(self, solution):
+        """
+        Validator output for a solution. The solution file is closed before
+        the validator reads it: Windows will not let another program open a
+        temporary file that is still open. Raises an error if the validator
+        gives no cost, rather than letting a failed check look like a
+        perfect (cost 0, no violations) solution.
+        """
+        fd, path = tempfile.mkstemp(suffix=".json")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(solution, f)
+            result = subprocess.run(
+                [VALIDATOR, self.instance_file_name, path],
+                capture_output=True,  # Python >= 3.7 only
+                text=True,  # Python >= 3.7 only
+            )
+        finally:
+            os.remove(path)
+        if "Total cost" not in result.stdout:
+            raise RuntimeError(
+                "The validator ({}) gave no cost for {} (exit code {}): {}".format(
+                    VALIDATOR, self.instance_file_name, result.returncode,
+                    (result.stderr or result.stdout).strip()[:300]
+                )
+            )
+        return result
+
     def solution_check(self, solution):
         # Check solution
         violations = 0
         cost = 0
         reasons = []
-        with tempfile.NamedTemporaryFile() as solution_file:
-            solution_file.write(json.dumps(solution).encode())
-            solution_file.seek(
-                0
-            )  # Not sure what this does (hard to find documentation) but makes it run quicker
-            result = subprocess.run(
-                ["./bin/IHTP_Validator", self.instance_file_name, solution_file.name],
-                capture_output=True,  # Python >= 3.7 only
-                text=True,  # Python >= 3.7 only
-            )
+        result = self.run_validator(solution)
         for line in result.stdout.splitlines():
             if "." in line and len(line.split()) == 1:
                 if int(line.split(".")[-1]) != 0:
@@ -328,16 +352,7 @@ class Optimiser:
 
     def solution_collect_costs(self, solution):
 
-        with tempfile.NamedTemporaryFile() as solution_file:
-            solution_file.write(json.dumps(solution).encode())
-            solution_file.seek(
-                0
-            )  # Not sure what this does (hard to find documentation) but makes it run quicker
-            result = subprocess.run(
-                ["./bin/IHTP_Validator", self.instance_file_name, solution_file.name],
-                capture_output=True,  # Python >= 3.7 only
-                text=True,  # Python >= 3.7 only
-            )
+        result = self.run_validator(solution)
         for line in result.stdout.splitlines():
             if "(" in line and "." in line:
                 self.costs[line.split(".")[0]].append(
