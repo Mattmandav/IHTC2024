@@ -41,8 +41,8 @@ from run_instances import (
 # (move pool, selection, acceptance)
 POOLS = [
     ("ours", "random", "sa"),
-    ("imada", "random", "improve_only"),
-    ("both", "mcrl", "r2r"),
+    ("imada", "random", "sa"),
+    ("both", "random", "sa"),
 ]
 REPLICATIONS = 10
 TIME_LIMIT = 600
