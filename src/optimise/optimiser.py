@@ -141,6 +141,7 @@ def save_greedy_cycles(greedy_info, initial_costs, input_file, seed):
         # Validator verdict on the initial solution (nurse coverage included)
         "feasible": initial_costs["Violations"] == 0,
         "violations": initial_costs["Violations"],
+        "cost": initial_costs["Cost"],
         "violation_types": initial_costs["Reasons"],
     }
     path = "{}/{}_seed{}.json".format(folder, instance_name, seed)

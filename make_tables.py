@@ -16,6 +16,9 @@ Section 4 (tables/section_4_tables.tex):
     greedy start        cycles needed per instance (tab:greedycycles)
     core counts         cost change with 1 and 10 cores against 4, for
                         Random + SA (tab:cost_core_increase)
+    first feasible      average time to, and cost of, the first feasible
+                        solution: SDU-IMADA against our greedy start
+                        (tab:first_feasible)
 
 Section 5 (tables/section_5_tables.tex), SDU-IMADA against Random + SA with
 each move pool, on all 93 instances:
@@ -63,6 +66,18 @@ averages it over each instance set and over all instances, using only
 instances where every run of the three core counts was feasible. Positive
 means a higher (worse) cost than with 4 cores. The last column counts the
 instances where the mean cost was lower than with 4 cores.
+
+The first-feasible table compares, per instance set, the average time to the
+first feasible solution and its cost. For SDU-IMADA these are
+first_feasible_seconds and first_feasible_cost in
+data/solutions/4core/imada/rep<RR>/result_<instance>.json (the earliest of
+its four threads, timed from the start of its search), averaged over its runs
+and then over instances. For our framework they are the greedy start's
+seconds and cost in data/greedy_cycles/<instance>_seed1.json: the same for
+every method and seed, since the construction is deterministic. Records
+without a cost come from before it was recorded: rerun record_greedy.py.
+Averages use only instances where both found a feasible solution; the last
+column counts instances where each did.
 
 A competition best that is missing, or that the validator finds infeasible,
 shows as "--" with a warning. The SDU-IMADA means come from
@@ -298,6 +313,16 @@ def number(x, sig=2):
     if abs(x) >= 10 ** sig:
         return str(int(round(x)))
     return text
+
+
+def seconds(x):
+    """Times to two significant figures, keeping a trailing zero: 1.0, 0.0096, 55."""
+    if x <= 0 or x < 1e-4:
+        return number(x)
+    if x >= 10:
+        return str(int(round(x)))
+    text = "{:#.2g}".format(x)
+    return text.rstrip(".") if "e" not in text else number(x)
 
 
 def tex(name):
@@ -733,6 +758,88 @@ def pool_tables():
     return results, ranks
 
 
+def first_feasible_table():
+    all_instances = [i for names in INSTANCE_SETS.values() for i in names]
+
+    # SDU-IMADA: mean over its runs that found a feasible solution
+    imada = defaultdict(list)
+    for path in glob.glob(os.path.join(SOLUTION_FOLDER, "imada", "rep*", "result_*.json")):
+        with open(path) as f:
+            r = json.load(f)
+        if r.get("first_feasible_seconds") is not None:
+            imada[r["instance"]].append((r["first_feasible_seconds"], r["first_feasible_cost"]))
+    if not imada:
+        sys.exit("No SDU-IMADA first-feasible data in {}".format(os.path.join(SOLUTION_FOLDER, "imada")))
+    imada_mean = {i: (sum(t for t, _ in v) / len(v), sum(c for _, c in v) / len(v)) for i, v in imada.items()}
+
+    # Ours: the greedy start
+    ours, missing, no_cost = {}, [], []
+    for instance in all_instances:
+        path = os.path.join(GREEDY_FOLDER, "{}_seed{}.json".format(instance, GREEDY_SEED))
+        if not os.path.isfile(path):
+            missing.append(instance)
+            continue
+        with open(path) as f:
+            r = json.load(f)
+        if "cost" not in r:
+            no_cost.append(instance)
+        elif r["feasible"]:
+            ours[instance] = (r["seconds"], r["cost"])
+    if no_cost:
+        sys.exit("Greedy records without a cost ({}{}): run record_greedy.py to recreate them.".format(
+            ", ".join(no_cost[:5]), ", ..." if len(no_cost) > 5 else ""))
+    if missing:
+        print("WARNING (first feasible): no greedy record for {}".format(", ".join(missing)), file=sys.stderr)
+
+    both = [i for i in all_instances if i in ours and i in imada_mean]
+    cells = {"SDU-IMADA": [], "Ours": []}
+    for names in INSTANCE_SETS.values():
+        in_set = [i for i in names if i in both]
+        for label, source in (("SDU-IMADA", imada_mean), ("Ours", ours)):
+            if in_set:
+                cells[label].append(seconds(sum(source[i][0] for i in in_set) / len(in_set)))
+                cells[label].append(str(int(round(sum(source[i][1] for i in in_set) / len(in_set)))))
+            else:
+                cells[label] += ["--", "--"]
+    n = len(all_instances)
+    found = {"SDU-IMADA": sum(i in imada_mean for i in all_instances),
+             "Ours": sum(i in ours for i in all_instances)}
+    rows = ["    {} & {} & {} of {} \\\\".format(
+        {"Ours": "Ours (greedy start)"}.get(label, label), " & ".join(cells[label]), found[label], n)
+        for label in ("SDU-IMADA", "Ours")]
+
+    only_imada = [i for i in all_instances if i in imada_mean and i not in ours]
+    caption = ("Average time to the first feasible solution and its average cost, for the SDU-IMADA "
+               "solver (earliest of its four threads, from the start of its search, mean of its runs) "
+               "and our greedy start (deterministic, so the same for every method and run), over the "
+               "{} instances where both found a feasible solution. The last column counts the instances "
+               "where each found one.".format(len(both)))
+    if only_imada:
+        caption += " Only SDU-IMADA found one for {}.".format(", ".join(tex(i) for i in only_imada))
+    width = 2 * len(INSTANCE_SETS)
+    set_headers = " & ".join("\\multicolumn{{2}}{{c}}{{{}}}".format(name.capitalize()) for name in INSTANCE_SETS)
+    rule = " ".join("\\cmidrule(lr){{{}-{}}}".format(2 + 2 * k, 3 + 2 * k) for k in range(len(INSTANCE_SETS)))
+    return "\n".join([
+        "% FIRST FEASIBLE SOLUTION",
+        "\\begin{table*}[ht]",
+        "\\begin{center}",
+        "\\centering",
+        "\\caption{{\\hilB{{{}}}\\label{{tab:first_feasible}}}} ".format(caption),
+        "\\begin{{tabular*}}{{\\textwidth}}{{@{{\\extracolsep{{\\fill}}}}l|{}|c@{{\\extracolsep{{\\fill}}}}}}".format(
+            "cc" * len(INSTANCE_SETS)),
+        "\\toprule",
+        "    Method & " + set_headers + " & Feasible \\\\",
+        "    " + rule,
+        "    & " + " & ".join(["Time (s) & Cost"] * len(INSTANCE_SETS)) + " & found \\\\",
+        "\\midrule ",
+    ] + rows + [
+        "\\botrule",
+        "\\end{tabular*}",
+        "\\end{center}",
+        "\\end{table*}",
+    ])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-o", "--output", default=os.path.join("tables", "section_3_tables.tex"),
@@ -771,6 +878,7 @@ def main():
         "% rerun the script instead.".format(GREEDY_FOLDER),
         greedy_table(),
         cores_table(runs),
+        first_feasible_table(),
     ])
     write(args.section5, [
         "% Generated by make_tables.py from {}. Do not edit by hand:\n"
